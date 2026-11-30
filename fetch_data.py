@@ -1,7 +1,8 @@
-"""Recolección de indicadores oficiales (BCRA, BCB SML, Westmetall LME, Yahoo)
-y noticias sectoriales (AutoData, Bing News RSS con snippet + URL real, Google
-News RSS, Ámbito, OilPrice, EIA), incluyendo extracción de párrafos del cuerpo
-de cada artículo y filtrado anti-duplicación en código.
+"""Recolección de indicadores oficiales (BCRA v4, Becerra Bursátil, BCB SML,
+Westmetall LME con serie histórica de 6 meses, Yahoo) y portales directos
+(AutoData Noticias + Mobility, Gasgoo, CnEVPost, Euronext-Reuters, Foundry-Planet,
+Cluster Industrial, Autocar Professional, Robotics & Automation News, Agência Brasil,
+Ámbito, OilPrice, EIA), con extracción de cuerpo y anti-duplicación en código.
 """
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -29,6 +30,12 @@ STOPWORDS = {
     "with", "from", "that", "this", "will", "after", "over", "into", "amid",
     "more", "than", "new", "nueva", "nuevo", "nuevos", "nuevas", "argentina",
     "brasil", "china", "europa", "global", "2026", "2027",
+}
+
+MONTH_MAP_EN = {
+    "january": "01", "february": "02", "march": "03", "april": "04",
+    "may": "05", "june": "06", "july": "07", "august": "08",
+    "september": "09", "october": "10", "november": "11", "december": "12",
 }
 
 
@@ -71,7 +78,6 @@ def extract_article_excerpt(url: str, timeout: int = 6) -> str:
         return ""
     try:
         raw_html = _get_text(url, timeout=timeout)
-        # Eliminar scripts, styles, nav, header, footer
         cleaned = re.sub(
             r"<(script|style|nav|header|footer|aside)[^>]*>.*?</\1>",
             " ",
@@ -83,26 +89,37 @@ def extract_article_excerpt(url: str, timeout: int = 6) -> str:
         for p in paragraphs:
             txt = html_lib.unescape(re.sub(r"<[^>]+>", " ", p))
             txt = re.sub(r"\s+", " ", txt).strip()
-            # Filtrar párrafos reales con oraciones informativas
-            if len(txt) >= 85 and "." in txt and not any(
+            if len(txt) >= 80 and "." in txt and not any(
                 bad in txt.lower()
                 for bad in ("cookies", "suscrib", "iniciar sesión", "registr", "todos los derechos")
             ):
                 good_paras.append(txt)
             if len(good_paras) >= 2:
                 break
-        return " ".join(good_paras)[:480]
+        return " ".join(good_paras)[:520]
     except Exception:
         return ""
 
 
+def _parse_westmetall_date(date_str: str) -> tuple[str, str]:
+    """Convierte '27. November 2026' en ('2026-11', '27/11')."""
+    m = re.match(r"(\d{1,2})\.\s*([A-Za-z]+)\s*(\d{4})", date_str.strip())
+    if not m:
+        return ("", date_str[:5])
+    day = f"{int(m.group(1)):02d}"
+    mon = MONTH_MAP_EN.get(m.group(2).lower(), "01")
+    year = m.group(3)
+    return (f"{year}-{mon}", f"{day}/{mon}")
+
+
 def fetch_westmetall_lme() -> dict[str, Any]:
-    """Obtiene LME Aluminium Cash, 3-month y Stock oficial desde Westmetall."""
+    """Obtiene LME Cash, 3 meses, Stock, variación mensual y serie de 6 meses de Westmetall."""
     url = "https://www.westmetall.com/en/markdaten.php?action=table&field=LME_Al_cash"
-    out: dict[str, Any] = {"source_url": url, "sessions": []}
+    out: dict[str, Any] = {"source_url": url, "sessions": [], "monthly_six_points": []}
     try:
-        html = _get_text(url)
+        html = _get_text(url, timeout=12)
         rows = re.findall(r"<tr[^>]*>.*?</tr>", html, re.S)
+        all_sessions: list[dict[str, Any]] = []
         for r in rows:
             cells = [
                 re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", c)).strip()
@@ -113,9 +130,12 @@ def fetch_westmetall_lme() -> dict[str, Any]:
                     cash = float(cells[1].replace(",", ""))
                     three_m = float(cells[2].replace(",", ""))
                     stock = int(cells[3].replace(",", ""))
-                    out["sessions"].append(
+                    ym, ddmm = _parse_westmetall_date(cells[0])
+                    all_sessions.append(
                         {
                             "date": cells[0],
+                            "ym": ym,
+                            "ddmm": ddmm,
                             "cash_usd_t": cash,
                             "three_month_usd_t": three_m,
                             "cash_minus_3m_usd_t": round(cash - three_m, 2),
@@ -124,11 +144,11 @@ def fetch_westmetall_lme() -> dict[str, Any]:
                     )
                 except ValueError:
                     continue
-            if len(out["sessions"]) >= 5:
-                break
-        if len(out["sessions"]) >= 2:
-            latest = out["sessions"][0]
-            prev = out["sessions"][1]
+
+        out["sessions"] = all_sessions[:5]
+        if len(all_sessions) >= 2:
+            latest = all_sessions[0]
+            prev = all_sessions[1]
             out["latest"] = latest
             out["previous"] = prev
             out["cash_daily_pct"] = round(
@@ -140,9 +160,42 @@ def fetch_westmetall_lme() -> dict[str, Any]:
                 * 100.0,
                 2,
             )
-            out["spread_change_usd_t"] = round(
-                latest["cash_minus_3m_usd_t"] - prev["cash_minus_3m_usd_t"], 2
-            )
+            out["stock_daily_change_t"] = latest["stock_tonnes"] - prev["stock_tonnes"]
+
+            # Última rueda disponible de cada mes (all_sessions está de más reciente a más antigua)
+            by_month: dict[str, dict[str, Any]] = {}
+            for s in all_sessions:
+                ym = s.get("ym")
+                if ym and ym not in by_month:
+                    by_month[ym] = s
+            months_sorted = sorted(by_month.keys())[-6:]
+            six_pts = [
+                {
+                    "label": by_month[m]["ddmm"],
+                    "date": by_month[m]["date"],
+                    "cash_usd_t": by_month[m]["cash_usd_t"],
+                    "three_month_usd_t": by_month[m]["three_month_usd_t"],
+                }
+                for m in months_sorted
+            ]
+            out["monthly_six_points"] = six_pts
+
+            # Comparación contra el cierre del mes anterior
+            if len(months_sorted) >= 2:
+                prev_month_close = by_month[months_sorted[-2]]
+                out["prev_month_close"] = prev_month_close
+                out["cash_vs_prev_month_pct"] = round(
+                    (latest["cash_usd_t"] - prev_month_close["cash_usd_t"])
+                    / prev_month_close["cash_usd_t"]
+                    * 100.0,
+                    2,
+                )
+                out["three_month_vs_prev_month_pct"] = round(
+                    (latest["three_month_usd_t"] - prev_month_close["three_month_usd_t"])
+                    / prev_month_close["three_month_usd_t"]
+                    * 100.0,
+                    2,
+                )
     except Exception as exc:
         out["warning"] = str(exc)
     return out
@@ -177,12 +230,12 @@ def fetch_bcb_sml_rates() -> dict[str, Any]:
 
 
 def fetch_bcra_principales_variables() -> dict[str, Any]:
-    """Obtiene TAMAR, BADLAR, Adelantos, A3500 y Reservas de la API oficial v4.0 del BCRA."""
+    """Obtiene TAMAR, BADLAR, Adelantos, Minorista/Mayorista y Reservas de la API v4 del BCRA."""
     url = "https://api.bcra.gob.ar/estadisticas/v4.0/Monetarias"
     wanted_ids = {
         1: "Reservas internacionales (USD millones)",
-        4: "Tipo de cambio minorista promedio vendedor (ARS/USD)",
-        5: "Tipo de cambio mayorista de referencia A3500 (ARS/USD)",
+        4: "Tipo de cambio minorista promedio vendedor BCRA (ARS/USD)",
+        5: "Tipo de cambio mayorista de referencia A3500 BCRA (ARS/USD)",
         7: "Tasa de interés BADLAR bancos privados (% TNA)",
         35: "Tasa de interés BADLAR bancos privados (% TEA)",
         44: "Tasa de interés TAMAR bancos privados (% TNA)",
@@ -192,7 +245,7 @@ def fetch_bcra_principales_variables() -> dict[str, Any]:
     }
     out: dict[str, Any] = {
         "source_url": "https://www.bcra.gob.ar/PublicacionesEstadisticas/Principales_variables.asp",
-        "api_url": url,
+        "minorista_methodology_url": "https://www.bcra.gob.ar/tipo-de-cambio-minorista/",
         "variables": [],
     }
     try:
@@ -204,7 +257,6 @@ def fetch_bcra_principales_variables() -> dict[str, Any]:
                     {
                         "id": vid,
                         "name": wanted_ids[vid],
-                        "official_description": item.get("descripcion"),
                         "date": item.get("ultFechaInformada"),
                         "value": item.get("ultValorInformado"),
                     }
@@ -214,8 +266,26 @@ def fetch_bcra_principales_variables() -> dict[str, Any]:
     return out
 
 
+def fetch_becerra_cierre() -> dict[str, Any]:
+    """Extrae el último informe diario de cierre de mercados de Becerra Bursátil (Córdoba)."""
+    blog_url = "https://bbsa.com.ar/blog/"
+    out: dict[str, Any] = {"source_url": blog_url}
+    try:
+        html = _get_text(blog_url, timeout=10)
+        m = re.search(
+            r'href="(https://bbsa\.com\.ar/blog/cierre-de-mercados-[^"]+)"', html, re.I
+        )
+        if m:
+            post_url = m.group(1)
+            out["post_url"] = post_url
+            out["excerpt"] = extract_article_excerpt(post_url, timeout=8)
+    except Exception as exc:
+        out["warning"] = str(exc)
+    return out
+
+
 def fetch_argentina_indicators() -> dict[str, Any]:
-    """Obtiene cotizaciones de dólar, A3500, tasas BCRA, riesgo país e inflación."""
+    """Obtiene cotizaciones de dólar, A3500, tasas BCRA, Becerra Bursátil, riesgo país e inflación."""
     result: dict[str, Any] = {"warnings": []}
     try:
         dolares = _get_json("https://dolarapi.com/v1/dolares")
@@ -252,6 +322,7 @@ def fetch_argentina_indicators() -> dict[str, Any]:
 
     result["bcb_sml_a3500_ptax"] = fetch_bcb_sml_rates()
     result["bcra_principales_variables"] = fetch_bcra_principales_variables()
+    result["becerra_bursatil"] = fetch_becerra_cierre()
     return result
 
 
@@ -268,7 +339,7 @@ def fetch_brazil_indicators() -> dict[str, Any]:
 
 
 def fetch_commodities() -> dict[str, Any]:
-    """Obtiene LME oficial desde Westmetall + futuros Brent (BZ=F), WTI (CL=F) y Gas TTF (TTF=F)."""
+    """Obtiene LME oficial (Westmetall 6 meses) + Brent, WTI y Gas TTF."""
     result: dict[str, Any] = {"warnings": [], "lme_westmetall": fetch_westmetall_lme()}
     symbols = {"aluminio_futuro": "ALI=F", "brent": "BZ=F", "wti": "CL=F", "gas_ttf_europa": "TTF=F"}
     for key, sym in symbols.items():
@@ -299,71 +370,96 @@ def fetch_commodities() -> dict[str, Any]:
     return result
 
 
+def _scrape_portal_links(
+    base_url: str, pattern: str, source_name: str, max_items: int = 6, prefix: str = ""
+) -> list[dict[str, str]]:
+    """Helper genérico para extraer titulares + enlaces desde portales sectoriales abiertos."""
+    items: list[dict[str, str]] = []
+    seen: set[str] = set()
+    try:
+        html = _get_text(base_url, timeout=11)
+        for m in re.finditer(pattern, html, re.S | re.I):
+            link = m.group(1).strip()
+            if prefix and link.startswith("/"):
+                link = prefix.rstrip("/") + link
+            title = html_lib.unescape(re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", m.group(2)))).strip()
+            if len(title) > 26 and link not in seen:
+                seen.add(link)
+                date_m = re.search(r"/(\d{4})/(\d{2})/(\d{2})/", link)
+                pub_d = f"{date_m.group(3)}/{date_m.group(2)}/{date_m.group(1)}" if date_m else ""
+                items.append({"title": title, "link": link, "pubDate": pub_d, "source": source_name})
+            if len(items) >= max_items:
+                break
+    except Exception:
+        pass
+    return items
+
+
 def fetch_autodata_direct(max_items: int = 8) -> list[dict[str, str]]:
-    """Extrae las últimas noticias y su cuerpo directamente de AutoData Brasil."""
-    url = "https://www.autodata.com.br/"
-    items: list[dict[str, str]] = []
-    seen: set[str] = set()
-    try:
-        html = _get_text(url, timeout=12)
-        for m in re.finditer(
-            r'href="(https://www\.autodata\.com\.br/noticias/\d{4}/\d{2}/\d{2}/[^"]+)"[^>]*>(.*?)</a>',
-            html,
-            re.S,
-        ):
-            link = m.group(1).strip()
-            title = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", m.group(2))).strip()
-            if len(title) > 25 and link not in seen:
-                seen.add(link)
-                date_m = re.search(r"/noticias/(\d{4})/(\d{2})/(\d{2})/", link)
-                pub_d = (
-                    f"{date_m.group(3)}/{date_m.group(2)}/{date_m.group(1)}"
-                    if date_m
-                    else ""
-                )
-                items.append(
-                    {"title": title, "link": link, "pubDate": pub_d, "source": "AutoData"}
-                )
-            if len(items) >= max_items:
-                break
-    except Exception:
-        pass
-    return items
+    """Extrae noticias y mobility de AutoData Brasil."""
+    return _scrape_portal_links(
+        "https://www.autodata.com.br/",
+        r'href="(https://www\.autodata\.com\.br/(?:noticias|mobility)/\d{4}/\d{2}/\d{2}/[^"]+)"[^>]*>(.*?)</a>',
+        "AutoData",
+        max_items=max_items,
+    )
 
 
-def fetch_gasgoo_direct(max_items: int = 6) -> list[dict[str, str]]:
-    """Extrae las últimas noticias directamente de Gasgoo China Automotive News."""
-    url = "https://autonews.gasgoo.com/"
-    items: list[dict[str, str]] = []
-    seen: set[str] = set()
-    try:
-        html = _get_text(url, timeout=12)
-        for m in re.finditer(
-            r'href="(https?://autonews\.gasgoo\.com/[^"]+\.html)"[^>]*>(.*?)</a>',
-            html,
-            re.S,
-        ):
-            link = m.group(1).strip()
-            title = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", m.group(2))).strip()
-            if len(title) > 28 and link not in seen:
-                seen.add(link)
-                items.append(
-                    {
-                        "title": title,
-                        "link": link,
-                        "pubDate": "",
-                        "source": "Gasgoo China Automotive News",
-                    }
-                )
-            if len(items) >= max_items:
-                break
-    except Exception:
-        pass
-    return items
+def fetch_gasgoo_direct(max_items: int = 5) -> list[dict[str, str]]:
+    """Extrae noticias de Gasgoo China Automotive News."""
+    return _scrape_portal_links(
+        "https://autonews.gasgoo.com/",
+        r'href="(https?://autonews\.gasgoo\.com/[^"]+)"[^>]*>(.*?)</a>',
+        "Gasgoo",
+        max_items=max_items,
+    )
+
+
+def fetch_foundry_planet_direct(max_items: int = 5) -> list[dict[str, str]]:
+    """Extrae innovaciones de HPDC/LPDC directamente de Foundry-Planet."""
+    return _scrape_portal_links(
+        "https://www.foundry-planet.com/",
+        r'href="((?:https://www\.foundry-planet\.com)?/d/[^"]+)"[^>]*>(.*?)</a>',
+        "Foundry-Planet",
+        max_items=max_items,
+        prefix="https://www.foundry-planet.com",
+    )
+
+
+def fetch_cluster_industrial_direct(max_items: int = 5) -> list[dict[str, str]]:
+    """Extrae noticias automotrices de México en Cluster Industrial."""
+    return _scrape_portal_links(
+        "https://clusterindustrial.com.mx/",
+        r'href="(https://clusterindustrial\.com\.mx/[a-z0-9\-]{20,}/)"[^>]*>(.*?)</a>',
+        "Cluster Industrial",
+        max_items=max_items,
+    )
+
+
+def fetch_euronext_reuters_direct(max_items: int = 6) -> list[dict[str, str]]:
+    """Extrae despachos industriales/energéticos de Reuters vía Euronext."""
+    return _scrape_portal_links(
+        "https://live.euronext.com/en/financial-news",
+        r'href="((?:https://live\.euronext\.com)?/en/financial-news/[a-z0-9\-]{15,})"[^>]*>(.*?)</a>',
+        "Reuters vía Euronext",
+        max_items=max_items,
+        prefix="https://live.euronext.com",
+    )
+
+
+def fetch_autocarpro_direct(max_items: int = 5) -> list[dict[str, str]]:
+    """Extrae noticias de autopartes y plantas en India desde Autocar Professional."""
+    return _scrape_portal_links(
+        "https://www.autocarpro.in/",
+        r'href="((?:https://www\.autocarpro\.in)?/news/[a-z0-9\-]{15,})"[^>]*>(.*?)</a>',
+        "Autocar Professional",
+        max_items=max_items,
+        prefix="https://www.autocarpro.in",
+    )
 
 
 def fetch_bing_news_rss(
-    query: str, max_items: int = 5, max_age_hours: int = 72
+    query: str, max_items: int = 4, max_age_hours: int = 72
 ) -> list[dict[str, str]]:
     """Consulta Bing News RSS obteniendo snippet informativo real y URL directa del medio."""
     url = f'https://www.bing.com/news/search?q={quote(query)}&qft=interval%3d%228%22&format=rss'
@@ -411,7 +507,7 @@ def fetch_bing_news_rss(
 def fetch_rss_feed(
     url: str,
     default_source: str,
-    max_items: int = 5,
+    max_items: int = 4,
     max_age_hours: int = 60,
 ) -> list[dict[str, str]]:
     """Lee un feed RSS filtrando artículos antiguos."""
@@ -461,7 +557,7 @@ def fetch_google_news_rss(
     query: str,
     hl: str = "es-419",
     gl: str = "AR",
-    max_items: int = 5,
+    max_items: int = 4,
     max_age_hours: int = 60,
 ) -> list[dict[str, str]]:
     """Consulta titulares recientes en Google News RSS."""
@@ -472,7 +568,7 @@ def fetch_google_news_rss(
     )
 
 
-def _enrich_with_excerpts(items: list[dict[str, str]], max_to_enrich: int = 3) -> list[dict[str, str]]:
+def _enrich_with_excerpts(items: list[dict[str, str]], max_to_enrich: int = 2) -> list[dict[str, str]]:
     """Extrae los primeros párrafos reales del artículo para los primeros candidatos."""
     for idx, it in enumerate(items):
         if idx < max_to_enrich and it.get("link") and "news.google.com" not in it["link"]:
@@ -480,6 +576,19 @@ def _enrich_with_excerpts(items: list[dict[str, str]], max_to_enrich: int = 3) -
             if excerpt:
                 it["article_excerpt"] = excerpt
     return items
+
+
+def _dedup_list(
+    raw_items: list[dict[str, str]], prev_urls: set[str], prev_titles: list[str]
+) -> list[dict[str, str]]:
+    out: list[dict[str, str]] = []
+    for it in raw_items:
+        if it.get("link") in prev_urls:
+            continue
+        if is_duplicate_title(it.get("title", ""), prev_titles):
+            continue
+        out.append(it)
+    return out
 
 
 def collect_daily_bundle(
@@ -495,72 +604,50 @@ def collect_daily_bundle(
     prev_titles = recent_titles or []
     prev_urls = set(recent_urls or [])
 
-    # Consultas Bing News RSS (traen snippet real con cifras + URL directa al diario)
     bing_queries: dict[str, str] = {
-        "ARGENTINA_ECONOMIA_INDUSTRIA": "UIA OR ADIMRA OR ADEFA OR AFAC OR BCRA industria metalurgica automotriz Argentina",
-        "CORDOBA_Y_GREMIOS": "Cordoba UOM OR SMATA OR metalurgica OR automotriz OR Iveco OR Renault OR Stellantis",
-        "BRASIL_AUTOMOTRIZ": "ANFAVEA OR Sindipeças OR Volkswagen OR Toyota OR Stellantis OR BYD producao Brasil",
-        "LATINOAMERICA_MEXICO": "Mexico automotriz planta autopartes Nissan OR General Motors OR Ford OR Stellantis OR Tesla",
-        "ESTADOS_UNIDOS_INDUSTRIA": "US automaker plant tariffs General Motors OR Ford OR Tesla OR Stellantis manufacturing",
-        "EUROPA_AUTOMOTRIZ_ENERGIA": "Europe automotive plant production Volkswagen OR Mercedes-Benz OR BMW OR Stellantis OR Renault OR TTF gas",
-        "CHINA_AUTOMOTRIZ": "China automaker BYD OR Geely OR Chery OR SAIC OR GAC production exports supplier",
-        "INDIA_Y_ASIA": "India Japan Korea automaker Tata Motors OR Mahindra OR Maruti Suzuki OR Toyota OR Hyundai production",
-        "FUNDICION_HPDC_COMPETIDORES": "aluminum die casting HPDC Nemak OR Handtmann OR Buhler OR Ryobi OR Ahresty OR foundry",
-        "GIGACASTING_Y_DIECASTING_WEEKLY": '"gigacasting" OR "giga-casting" OR "mega-casting" OR "Die-Casting Weekly" OR "Die Casting Weekly" aluminum automotive',
-        "INYECTORAS_Y_LINKEDIN_INDUSTRIA": 'site:linkedin.com ("IDRA Group" OR "Buhler" OR "LK Machinery" OR "Italpresse Gauss" OR "YIZUMI" OR "Nemak" OR "Handtmann" OR "GF Casting" OR "gigacasting" OR "die casting")',
-        "GASGOO_CHINA_AUTOMOTIVE": 'site:gasgoo.com OR "Gasgoo" China automotive EV aluminum supplier production',
-        "IA_ROBOTICA_MANUFACTURA": "industrial robotics AI manufacturing ABB OR FANUC OR KUKA OR Siemens OR Rockwell OR CNC automation",
-        "PETROLEO_GAS_FLETES": "Brent WTI oil price OPEC shipping freight Red Sea LNG energy market",
+        "ARGENTINA_INDUSTRIA_Y_ENERGIA": '"Bloomberg Línea" OR Infobae OR Ámbito OR BCRA (automotriz OR Pacheco OR Zárate OR Vaca Muerta OR GNL OR UIA OR ADIMRA OR ADEFA) Argentina',
+        "CORDOBA_Y_GREMIOS": '(Cba24n OR "La Voz" OR "Hoy Día" OR "Comercio y Justicia") Cordoba (UOM OR SMATA OR Pauny OR Iveco OR Renault OR Stellantis OR Volkswagen)',
+        "BRASIL_AUTOMOTRIZ": 'ANFAVEA OR Sindipeças OR AutoData OR "Automotive Business" OR Volkswagen OR Toyota OR Stellantis OR BYD Brasil',
+        "LATINOAMERICA_MEXICO": '"Cluster Industrial" OR "Mexico Industry" OR "El Economista" Mexico automotriz planta autopartes',
+        "ESTADOS_UNIDOS_OEM_MAQUINARIA": 'Reuters OR CNBC (Tesla OR "General Motors" OR Ford OR EMAG OR Stellantis) manufacturing plant acquisition tariffs',
+        "EUROPA_OEM_REGULACION_GREMIOS": 'Reuters (EU OR "European Commission" OR "IG Metall" OR Volkswagen OR BMW OR "Mercedes-Benz" OR Stellantis OR Volvo) hybrid emissions plant',
+        "CHINA_OEM_ROBOTICA": 'BYD OR XPeng OR Geely OR Chery OR SAIC OR Guangzhou EV platform humanoid robotics R&D',
+        "INDIA_Y_ASIA_AUTOPARTES": '("Autocar Professional" OR ETAuto OR "Tata AutoComp" OR "Tata Motors" OR Mahindra OR Maruti OR Toyota OR Hyundai) plant manufacturing',
+        "FUNDICION_HPDC_GIGACASTING": '"Foundry-Planet" OR EUROGUSS OR "Die-Casting Weekly" OR gigacasting OR HPDC OR Nemak OR Handtmann OR Buhler OR IDRA aluminum casting',
+        "IA_Y_ROBOTICA_INDUSTRIAL": 'humanoid robots factory OR "ABB Robotics" OR FANUC OR KUKA OR Siemens OR "Rockwell Automation" OR Hexagon CNC manufacturing',
+        "PETROLEO_OPEP_LOGISTICA": 'OPEC+ ministerial meeting OR Brent WTI settlement OR Freightos shipping rates',
     }
 
     gn_queries: dict[str, tuple[str, str, str]] = {
-        "ARGENTINA_FINANZAS": (
-            f'(BCRA OR "dolar oficial" OR tasas OR TAMAR OR "riesgo pais" OR Merval OR UIA) economia Argentina {when_tag}',
+        "ARGENTINA_CAMBIOS_BCRA": (
+            f'(site:bcra.gob.ar OR site:bloomberglinea.com OR site:ambito.com OR site:infobae.com) (dolar OR "balance cambiario" OR automotriz OR energia) Argentina {when_tag}',
             "es-419",
             "AR",
         ),
-        "CORDOBA": (
-            f'(Cordoba OR "San Francisco" OR "Las Varillas") (UOM OR SMATA OR metalurgica OR automotriz OR Iveco OR Renault OR Stellantis) {when_tag}',
+        "CORDOBA_LOCAL": (
+            f'(site:cba24n.com.ar OR site:hoydia.com.ar OR site:lavoz.com.ar) (Pauny OR UOM OR SMATA OR automotriz OR metalurgica) {when_tag}',
             "es-419",
             "AR",
         ),
-        "BRASIL": (
-            f'(ANFAVEA OR ABIFA OR Sindipeças OR AutoData OR "Automotive Business" OR Volkswagen OR Toyota OR Stellantis OR BYD) Brasil {when_tag}',
-            "pt-BR",
-            "BR",
-        ),
-        "MEXICO_LATAM": (
-            f'("Cluster Industrial" OR "El Economista") Mexico automotriz autopartes planta {when_tag}',
-            "es-419",
-            "MX",
-        ),
-        "EUROPA_FUNDICION_Y_AUTOS": (
-            f'(Volkswagen OR BMW OR "Mercedes-Benz" OR Stellantis OR Renault OR EUROGUSS OR Handtmann) Europe production {when_tag}',
+        "EUROPA_REUTERS": (
+            f'site:reuters.com (Volkswagen OR "IG Metall" OR "plug-in hybrid" OR Stellantis OR Tesla OR OPEC) {when_tag}',
             "en-US",
             "US",
         ),
-        "CHINA_AUTOS_Y_ALUMINIO": (
-            f'(BYD OR Geely OR Chery OR SAIC OR Gasgoo OR SHFE) China aluminum automotive {when_tag}',
+        "INDIA_ETAUTO": (
+            f'(site:autocarpro.in OR site:auto.economictimes.indiatimes.com) (plant OR factory OR casting OR EV) {when_tag}',
             "en-US",
-            "US",
-        ),
-        "INDIA_ASIA_AUTOS": (
-            f'("Tata Motors" OR Mahindra OR "Maruti Suzuki" OR "ACMA India" OR Toyota OR Hyundai) manufacturing {when_tag}',
-            "en-US",
-            "US",
-        ),
-        "IA_Y_ROBOTICA": (
-            f'("ABB Robotics" OR FANUC OR KUKA OR Yaskawa OR Siemens OR "Rockwell Automation" OR NVIDIA OR CNC) manufacturing {when_tag}',
-            "en-US",
-            "US",
+            "IN",
         ),
     }
 
     direct_rss: dict[str, tuple[str, str]] = {
         "AMBITO_ECONOMIA": ("https://www.ambito.com/rss/pages/economia.xml", "Ámbito"),
+        "AGENCIA_BRASIL_ECONOMIA": ("https://agenciabrasil.ebc.com.br/rss/economia/feed.xml", "Agência Brasil"),
+        "ROBOTICS_AUTOMATION_NEWS": ("https://roboticsandautomationnews.com/feed/", "Robotics & Automation News"),
+        "CNEVPOST_CHINA": ("https://cnevpost.com/feed/", "CnEVPost"),
         "OILPRICE_ENERGIA": ("https://oilprice.com/rss/main", "OilPrice"),
         "US_EIA_ENERGIA": ("https://www.eia.gov/rss/todayinenergy.xml", "U.S. EIA"),
-        "BBC_WORLD_GLOBAL": ("https://feeds.bbci.co.uk/news/world/rss.xml", "BBC World"),
     }
 
     news_by_topic: dict[str, list[dict[str, str]]] = {}
@@ -569,8 +656,15 @@ def collect_daily_bundle(
         fut_arg = pool.submit(fetch_argentina_indicators)
         fut_bra = pool.submit(fetch_brazil_indicators)
         fut_com = pool.submit(fetch_commodities)
-        fut_autodata = pool.submit(fetch_autodata_direct, 8)
-        fut_gasgoo = pool.submit(fetch_gasgoo_direct, 6)
+
+        direct_portals = {
+            "BRASIL_AUTODATA_DIRECTO": pool.submit(fetch_autodata_direct, 8),
+            "CHINA_GASGOO_DIRECTO": pool.submit(fetch_gasgoo_direct, 5),
+            "GLOBAL_FOUNDRY_PLANET_DIRECTO": pool.submit(fetch_foundry_planet_direct, 5),
+            "LATAM_CLUSTER_INDUSTRIAL_DIRECTO": pool.submit(fetch_cluster_industrial_direct, 5),
+            "GLOBAL_REUTERS_EURONEXT_DIRECTO": pool.submit(fetch_euronext_reuters_direct, 6),
+            "INDIA_AUTOCARPRO_DIRECTO": pool.submit(fetch_autocarpro_direct, 5),
+        }
 
         feed_futures = {}
         for key, q in bing_queries.items():
@@ -583,37 +677,13 @@ def collect_daily_bundle(
         argentina_data = fut_arg.result()
         brasil_data = fut_bra.result()
         commodities_data = fut_com.result()
-        autodata_items = fut_autodata.result()
-        gasgoo_items = fut_gasgoo.result()
+
+        for key, pfut in direct_portals.items():
+            news_by_topic[key] = _dedup_list(pfut.result(), prev_urls, prev_titles)
 
         for fut in as_completed(feed_futures):
             topic = feed_futures[fut]
-            raw_items = fut.result()
-            filtered: list[dict[str, str]] = []
-            for it in raw_items:
-                if it.get("link") in prev_urls:
-                    continue
-                if is_duplicate_title(it.get("title", ""), prev_titles):
-                    continue
-                filtered.append(it)
-            news_by_topic[topic] = filtered
-
-        # Enriquecer con párrafos reales del cuerpo del artículo en paralelo
-        autodata_clean = [
-            it
-            for it in autodata_items
-            if it.get("link") not in prev_urls
-            and not is_duplicate_title(it.get("title", ""), prev_titles)
-        ]
-        news_by_topic["BRASIL_AUTODATA_DIRECTO"] = autodata_clean
-
-        gasgoo_clean = [
-            it
-            for it in gasgoo_items
-            if it.get("link") not in prev_urls
-            and not is_duplicate_title(it.get("title", ""), prev_titles)
-        ]
-        news_by_topic["CHINA_GASGOO_DIRECTO"] = gasgoo_clean
+            news_by_topic[topic] = _dedup_list(fut.result(), prev_urls, prev_titles)
 
         enrich_futs = [
             pool.submit(_enrich_with_excerpts, items, 2)

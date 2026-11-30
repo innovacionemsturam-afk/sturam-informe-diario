@@ -34,6 +34,7 @@ MONTHS_ES = [
     "enero", "febrero", "marzo", "abril", "mayo", "junio",
     "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre",
 ]
+DAYS_ES = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"]
 
 
 def load_history() -> dict:
@@ -142,10 +143,11 @@ def main() -> None:
     date_iso = now.strftime("%Y-%m-%d")
     date_slash = now.strftime("%d/%m/%Y")
     closing_slash = prev_bday.strftime("%d/%m/%Y")
-    edition_human = f"{now.day} de {MONTHS_ES[now.month - 1]} de {now.year}"
+    edition_human = f"{DAYS_ES[now.weekday()]} {now.day} de {MONTHS_ES[now.month - 1]} de {now.year}"
     subject = f"{SUBJECT_PREFIX} {date_slash}"
 
     history = load_history()
+    bundle: dict | None = None
 
     if args.send and not args.dry_run and not args.test_to and not args.force:
         if date_iso in set(history.get("sent_dates", [])):
@@ -173,7 +175,7 @@ def main() -> None:
         )
 
     has_logo = LOGO_PATH.exists()
-    html_body = render_report_html(report, has_logo=has_logo)
+    html_body = render_report_html(report, has_logo=has_logo, bundle=bundle)
 
     if args.test_to:
         to_list = [args.test_to]

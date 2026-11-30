@@ -1,143 +1,282 @@
-"""Plantilla HTML idéntica a la edición aprobada por STURAM S.A. (18/11/2026).
+"""Plantilla HTML idéntica a la edición modelo del 30/11/2026 aprobada por STURAM S.A.
 
-Incluye las hojas de estilo originales para visualización e impresión A4 vertical,
-listas de bullets por noticia, tablas KPI, cuadro de prioridades gerenciales y
-sección de Notas de Validación, con estilos inline de respaldo para Gmail.
+Incluye:
+- Encabezado corporativo + botón 'Imprimir / guardar PDF'
+- Resumen Estratégico compacto por ejes temáticos
+- Tarjetas <article class="story"> agrupadas de a 4 en <section class="story-page">
+  con párrafo <p class="f"> conciso, impacto en terracota (#a74923) y fuentes enlazadas
+- Gráfico SVG real de 6 meses de LME Aluminio (Cash vs 3 meses) en la sección ALUMINIO
+- Boletín Semanal Informativo de Clientes y Competidores (los lunes) con anclas #nXX
+- Control de Fuentes, Novedad y Alcance con matriz desplegable <details> del directorio completo
+- Tabla de Análisis Gerencial Final con anclas #nXX y acción gerencial por área responsable
 """
 
 from html import escape
 from typing import Any
 
+from sources_directory import compute_directory_status
 
-def render_report_html(report: dict[str, Any], has_logo: bool = False) -> str:
-    """Renderiza el informe estratégico diario con el diseño aprobado de STURAM S.A."""
+
+def _render_lme_svg_chart(six_points: list[dict[str, Any]], closing_date: str) -> str:
+    """Construye el gráfico SVG de los últimos 6 cierres mensuales verificados de Westmetall."""
+    if not six_points or len(six_points) < 3:
+        return ""
+
+    vals = [
+        float(p["cash_usd_t"]) for p in six_points if p.get("cash_usd_t") is not None
+    ] + [
+        float(p["three_month_usd_t"])
+        for p in six_points
+        if p.get("three_month_usd_t") is not None
+    ]
+    if not vals:
+        return ""
+
+    vmin = int((min(vals) - 80) // 100 * 100)
+    vmax = int(((max(vals) + 120) // 100 + 1) * 100)
+    if vmax <= vmin:
+        vmax = vmin + 400
+
+    # Área de trazado: x de 80 a 550, y de 17 (vmax) a 135 (vmin)
+    def y_pos(v: float) -> float:
+        return round(135.0 - (v - vmin) / (vmax - vmin) * 118.0, 2)
+
+    n = len(six_points)
+    xs = [round(80.0 + i * (470.0 / max(n - 1, 1)), 1) for i in range(n)]
+
+    grid_svg = ""
+    step = max(int((vmax - vmin) // 4 // 50 * 50), 100)
+    tick = vmin
+    while tick <= vmax:
+        gy = y_pos(float(tick))
+        grid_svg += (
+            f'<line x1="65" x2="580" y1="{gy}" y2="{gy}" stroke="#dee4ec"/>'
+            f'<text x="12" y="{round(gy + 4, 1)}" font-size="11" fill="#587085">{tick}</text>'
+        )
+        tick += step
+
+    cash_pts = " ".join(f"{xs[i]},{y_pos(float(p['cash_usd_t']))}" for i, p in enumerate(six_points))
+    m3_pts = " ".join(f"{xs[i]},{y_pos(float(p['three_month_usd_t']))}" for i, p in enumerate(six_points))
+
+    cash_circles = "".join(
+        f'<circle cx="{xs[i]}" cy="{y_pos(float(p["cash_usd_t"]))}" r="3" fill="#14548b"/>'
+        for i, p in enumerate(six_points)
+    )
+    m3_circles = "".join(
+        f'<circle cx="{xs[i]}" cy="{y_pos(float(p["three_month_usd_t"]))}" r="3" fill="#a74923"/>'
+        for i, p in enumerate(six_points)
+    )
+    x_labels = "".join(
+        f'<text x="{xs[i]}" y="168" text-anchor="middle" font-size="11" fill="#587085">{escape(str(p.get("label", "")))}</text>'
+        for i, p in enumerate(six_points)
+    )
+
+    return (
+        '<div class="chart" style="margin:12px 0;max-width:700px;">'
+        "<strong>LME — últimos seis meses (USD/t)</strong>"
+        '<svg viewBox="0 0 610 190" role="img" aria-label="Cotizaciones LME, seis últimas ruedas mensuales disponibles" style="width:100%;height:auto;display:block;">'
+        f"{grid_svg}"
+        f'<polyline fill="none" stroke="#14548b" stroke-width="2.5" points="{cash_pts}"/>'
+        f"{cash_circles}"
+        f'<polyline fill="none" stroke="#a74923" stroke-width="2.5" points="{m3_pts}"/>'
+        f"{m3_circles}"
+        f"{x_labels}"
+        "</svg>"
+        f'<p class="chart-note" style="font-size:11px;color:#587085;margin:3px 0;">Azul: cash · terracota: tres meses. Última rueda disponible de cada mes (al {escape(closing_date)}). Fuente: Westmetall, observaciones verificadas; no son medias mensuales.</p>'
+        "</div>"
+    )
+
+
+def _format_rich_text(raw: str) -> str:
+    """Escapa HTML preservando resaltado en frases clave como Dólar oficial minorista BCRA."""
+    txt = escape(raw or "")
+    for highlight in (
+        "CIERRE DEL DÍA HÁBIL ANTERIOR",
+    ):
+        txt = txt.replace(highlight, f"<strong>{highlight}</strong>")
+    # Resaltar oración inicial de Dólar oficial minorista BCRA si aparece
+    if "Dólar oficial minorista BCRA" in txt and "<strong>Dólar oficial" not in txt:
+        parts = txt.split(".", 1)
+        if len(parts) == 2:
+            txt = f"<strong>{parts[0]}.</strong>{parts[1]}"
+    return txt
+
+
+def render_report_html(
+    report: dict[str, Any],
+    has_logo: bool = False,
+    bundle: dict[str, Any] | None = None,
+) -> str:
+    """Renderiza el informe estratégico diario replicando el modelo del 30/11/2026."""
     edition_date = escape(report.get("edition_date", ""))
     closing_date = escape(report.get("closing_date", ""))
     summary_items = report.get("strategic_summary", [])
     stories = report.get("stories", [])
+    weekly_bulletin = report.get("weekly_bulletin")
+    monthly_bulletin = report.get("monthly_bulletin")
     top_five = report.get("top_five_analysis", [])
     validation_notes = report.get("validation_notes", [])
 
-    # Si no viene la lista plana stories pero viene regions, aplanarla respetando el orden
-    if not stories and report.get("regions"):
-        for reg_block in report.get("regions", []):
-            reg_name = reg_block.get("region", "")
-            for n in reg_block.get("news", []):
-                n_copy = dict(n)
-                n_copy.setdefault("region", reg_name)
-                stories.append(n_copy)
+    lme_six_points = []
+    if bundle:
+        lme_six_points = (
+            bundle.get("commodities", {})
+            .get("lme_westmetall", {})
+            .get("monthly_six_points", [])
+        ) or report.get("lme_six_points", [])
+    else:
+        lme_six_points = report.get("lme_six_points", [])
 
     summary_html = ""
     for item in summary_items:
         topic = escape(item.get("topic", ""))
-        # Permitir etiquetas seguras básicas o escapar y resaltar frases clave
-        raw_text = escape(item.get("text", ""))
-        raw_text = raw_text.replace(
-            "CIERRE DEL DÍA HÁBIL ANTERIOR",
-            "<strong>CIERRE DEL DÍA HÁBIL ANTERIOR</strong>",
-        )
+        txt = _format_rich_text(item.get("text", ""))
         summary_html += (
-            f'<p class="summary-item" style="font-size:14px;line-height:1.46;margin:8px 0;padding-left:4px;">'
-            f"<b>{topic}: </b>{raw_text}</p>"
+            f'<p style="padding-left:4px;line-height:1.5;margin:9px 0;">'
+            f"<strong>{topic}</strong> — {txt}</p>\n"
         )
 
-    stories_html = ""
-    for idx, story in enumerate(stories, start=1):
-        num_str = f"{idx:02d}"
-        page_start_cls = " print-page-start" if (idx - 1) % 4 == 0 else ""
-        region = escape(story.get("region", "GLOBAL"))
-        meta_sub = escape(
-            story.get("meta_subtitle")
-            or f"{story.get('published_date', closing_date)} · {story.get('source_name', '')}"
-        )
-        title = escape(story.get("title", ""))
+    # Agrupar noticias de a 4 en <section class="story-page">
+    pages_html = ""
+    chart_rendered = False
+    for page_start in range(0, len(stories), 4):
+        chunk = stories[page_start : page_start + 4]
+        cards_html = ""
+        for offset, story in enumerate(chunk):
+            idx = page_start + offset + 1
+            num_str = f"{idx:02d}"
+            region = escape(story.get("region", "GLOBAL"))
+            meta_sub = escape(story.get("meta_subtitle") or closing_date)
+            title = escape(story.get("title", ""))
 
-        bullets = story.get("bullets") or []
-        if not bullets and story.get("fact_description"):
-            bullets = [story["fact_description"]]
-        bullets_li = "".join(
-            f'<li style="margin:0 0 5px 0;">{escape(str(b))}</li>' for b in bullets
-        )
-
-        kpi_html = ""
-        kpi = story.get("kpi_table")
-        if isinstance(kpi, dict) and kpi.get("headers") and kpi.get("rows"):
-            note = escape(kpi.get("note", ""))
-            if note:
-                kpi_html += f'<p class="source-note" style="font-size:12px;color:#647686;margin-top:9px;">{note}</p>'
-            ths = "".join(
-                f'<th style="padding:7px 9px;border:1px solid #d6e2ea;text-align:left;vertical-align:top;background:#153752;color:white;">{escape(str(h))}</th>'
-                for h in kpi["headers"]
+            # Soportar fact_paragraph conciso (preferido) o unir bullets en un párrafo limpio
+            fact_text = story.get("fact_paragraph") or " ".join(
+                str(b).strip() for b in (story.get("bullets") or [])
             )
-            trs = ""
-            for row in kpi["rows"]:
-                tds = "".join(
-                    f'<td style="padding:7px 9px;border:1px solid #d6e2ea;text-align:left;vertical-align:top;">{escape(str(cell))}</td>'
-                    for cell in row
-                )
-                trs += f"<tr>{tds}</tr>"
-            kpi_html += (
-                f'<table class="kpi" style="width:100%;border-collapse:collapse;margin:9px 0 12px;font-size:12px;">'
-                f"<thead><tr>{ths}</tr></thead><tbody>{trs}</tbody></table>"
+            fact_formatted = _format_rich_text(fact_text)
+
+            chart_block = ""
+            if not chart_rendered and "ALUMINIO" in region.upper() and lme_six_points:
+                chart_block = _render_lme_svg_chart(lme_six_points, closing_date)
+                chart_rendered = True
+
+            impact_label = escape(story.get("impact_label", "MIXTO"))
+            impact_detail = escape(story.get("impact_detail", ""))
+
+            sources = story.get("sources") or []
+            source_links = " · ".join(
+                f'<a href="{escape(str(s.get("url", "#")))}" target="_blank" rel="noopener noreferrer" style="color:#126192;">{escape(str(s.get("name", "Fuente")))}</a>'
+                for s in sources
+                if s.get("url")
             )
 
-        impact_label = escape(story.get("impact_label", "MIXTO"))
-        impact_detail = escape(story.get("impact_detail", ""))
+            cards_html += (
+                f'<article class="story" id="n{num_str}" '
+                f'style="background:white;border:1px solid #dee4ec;border-radius:12px;padding:22px;margin-bottom:17px;break-inside:avoid;">'
+                f'<div class="meta" style="color:#587085;font-size:13px;">'
+                f'<span class="country-strong" style="color:#0648C8;font-size:26px;font-weight:800;line-height:1.25;display:inline-block;">{region}</span>'
+                f" · {num_str} · {meta_sub}</div>"
+                f'<h2 style="font-size:20px;color:#123a58;margin:8px 0;">{title}</h2>'
+                f'<p class="f" style="margin:8px 0;line-height:1.6;">{fact_formatted}</p>'
+                f"{chart_block}"
+                f'<div class="impact" style="background:#edf4f9;border-left:4px solid #297c9d;padding:12px;margin-top:12px;">'
+                f'<strong class="tag" style="font-weight:700;color:#a74923;">IMPACTO STURAM — {impact_label}</strong><br>{impact_detail}</div>'
+                f'<p class="sources" style="font-size:12px;margin:8px 0 0;line-height:1.4;"><strong>Fuentes:</strong> {source_links}</p>'
+                f"</article>\n"
+            )
+        pages_html += f'<section class="story-page">\n{cards_html}</section>\n'
 
-        sources = story.get("sources") or []
-        if not sources and story.get("source_url"):
-            sources = [
-                {
-                    "name": story.get("source_name", "Fuente original"),
-                    "url": story.get("source_url", "#"),
-                }
-            ]
-        source_links = " · ".join(
-            f'<a href="{escape(str(s.get("url", "#")))}" rel="noopener noreferrer" target="_blank" style="color:#126192;text-decoration:underline;">{escape(str(s.get("name", "Fuente")))}</a>'
-            for s in sources
-            if s.get("url")
+    # Boletín Semanal (Lunes) y Mensual (Primer lunes)
+    bulletins_html = ""
+    if isinstance(weekly_bulletin, dict) and (
+        weekly_bulletin.get("clients_summary") or weekly_bulletin.get("competitors_summary")
+    ):
+        wb_period = escape(weekly_bulletin.get("period", "Índice semanal de novedades incorporadas en esta edición; no se duplican noticias ni cifras ya expuestas."))
+        # Permitir referencias #nXX convirtiéndolas en links internos <a href="#nXX">
+        def _link_refs(text_raw: str) -> str:
+            esc = escape(text_raw or "")
+            import re as _re
+            return _re.sub(
+                r"#(n\d{2})",
+                r'<a href="#\1" style="color:#126192;">#\1</a>',
+                esc,
+            )
+
+        bulletins_html += (
+            '<section class="grouped-intel" style="background:#fff;border:1px solid #d5e0ea;border-radius:12px;padding:24px;margin:22px 0;line-height:1.58;color:#203544;">'
+            '<h2 style="color:#114464;font-size:22px;margin:0 0 12px;">BOLETÍN SEMANAL INFORMATIVO DE CLIENTES Y COMPETIDORES</h2>'
+            f"<p>{wb_period}</p>"
+            '<h3 style="color:#205879;font-size:16px;margin:16px 0 7px;">Clientes actuales y potenciales</h3>'
+            f"<p>{_link_refs(weekly_bulletin.get('clients_summary', ''))}</p>"
+            '<h3 style="color:#205879;font-size:16px;margin:16px 0 7px;">Competidores y tecnología</h3>'
+            f"<p>{_link_refs(weekly_bulletin.get('competitors_summary', ''))}</p>"
+            "</section>\n"
         )
 
-        stories_html += (
-            f'<section class="story{page_start_cls}" id="n{num_str}" '
-            f'style="background:white;border:1px solid #dee4ec;border-radius:12px;padding:22px;margin-bottom:17px;break-inside:avoid;">'
-            f'<p class="meta" style="color:#587085;font-size:13px;margin:0 0 6px 0;">'
-            f'<span class="country-strong" style="color:#0648C8;font-size:26px;font-weight:800;line-height:1.25;display:inline-block;">{region}</span>'
-            f" · {num_str} · {meta_sub}</p>"
-            f'<h2 style="font-size:20px;color:#123a58;margin:8px 0;">{title}</h2>'
-            f'<ul class="news-bullets" style="padding-left:24px;margin:10px 0 14px;line-height:1.52;">{bullets_li}</ul>'
-            f"{kpi_html}"
-            f'<div class="impact" style="background:#edf4f9;border-left:4px solid #297c9d;padding:12px;margin-top:12px;">'
-            f"<b>IMPACTO STURAM — {impact_label}: </b>{impact_detail}</div>"
-            f'<p class="source-note" style="font-size:12px;color:#647686;margin-top:9px;">Fuentes: {source_links}</p>'
-            f"</section>"
+    if isinstance(monthly_bulletin, dict) and monthly_bulletin.get("summary"):
+        bulletins_html += (
+            '<section class="grouped-intel" style="background:#fff;border:1px solid #d5e0ea;border-radius:12px;padding:24px;margin:22px 0;line-height:1.58;color:#203544;">'
+            '<h2 style="color:#114464;font-size:22px;margin:0 0 12px;">BOLETÍN MENSUAL INFORMATIVO DE NUEVOS NEGOCIOS</h2>'
+            f"<p>{escape(monthly_bulletin.get('summary', ''))}</p>"
+            "</section>\n"
         )
 
+    # Control de fuentes, novedad y alcance + Directorio desplegable
+    dir_sections = compute_directory_status(stories, bundle)
+    total_dir_links = sum(len(rows) for _, rows in dir_sections)
+    dir_tables_html = ""
+    for sec_title, rows in dir_sections:
+        trs = "".join(
+            f'<tr><td style="padding:8px;border:1px solid #d8e0e8;"><a href="{escape(u)}" target="_blank" rel="noopener noreferrer" style="color:#126192;">{escape(n)}</a></td>'
+            f'<td style="padding:8px;border:1px solid #d8e0e8;">{escape(st)}</td></tr>\n'
+            for n, u, st in rows
+        )
+        dir_tables_html += (
+            f'<h3 style="color:#205879;font-size:16px;margin:16px 0 7px;">{escape(sec_title)}</h3>'
+            '<table class="priority-table" style="border-collapse:collapse;width:100%;font-size:13px;margin:12px 0;">'
+            '<thead><tr><th style="padding:9px;border:1px solid #d8e0e8;background:#153752;color:white;text-align:left;">Fuente</th>'
+            '<th style="padding:9px;border:1px solid #d8e0e8;background:#153752;color:white;text-align:left;">Estado</th></tr></thead>'
+            f"<tbody>{trs}</tbody></table>\n"
+        )
+
+    notes_p = ""
+    for note in validation_notes:
+        if isinstance(note, dict):
+            lbl = escape(note.get("label", ""))
+            txt = escape(note.get("text", ""))
+            notes_p += f"<p><strong>{lbl}:</strong> {txt}</p>\n"
+        else:
+            raw_n = str(note)
+            if ":" in raw_n and len(raw_n.split(":", 1)[0]) < 35:
+                head, rest = raw_n.split(":", 1)
+                notes_p += f"<p><strong>{escape(head)}:</strong>{escape(rest)}</p>\n"
+            else:
+                notes_p += f"<p>{escape(raw_n)}</p>\n"
+
+    control_html = (
+        '<section class="grouped-intel review" style="background:#fff;border:1px solid #d5e0ea;border-radius:12px;padding:24px;margin:22px 0;line-height:1.58;color:#203544;font-size:13px;">'
+        '<h2 style="color:#114464;font-size:22px;margin:0 0 12px;">CONTROL DE FUENTES, NOVEDAD Y ALCANCE</h2>'
+        f"{notes_p}"
+        f'<details style="margin:8px 0;"><summary style="cursor:pointer;color:#205879;font-weight:bold;">Ver control del directorio de fuentes ({total_dir_links} enlaces)</summary>'
+        f"{dir_tables_html}</details></section>\n"
+    )
+
+    # Análisis gerencial final con enlaces internos #nXX
     top5_rows = ""
     for i, item in enumerate(top_five, start=1):
-        fact = escape(item.get("fact_and_figure", ""))
-        reading = escape(
-            item.get("management_reading")
-            or f"{item.get('mechanism', '')} ({item.get('risk_or_opportunity', '')} - {item.get('horizon', '')}). A observar: {item.get('what_to_watch', '')}"
+        ref_id = escape(str(item.get("story_ref", "")).lstrip("#"))
+        label = escape(item.get("short_title") or item.get("fact_and_figure", ""))
+        action = escape(item.get("proposed_action") or item.get("management_reading", ""))
+        prio_cell = (
+            f'{i}. <a href="#{ref_id}" style="color:#126192;">{label}</a>'
+            if ref_id
+            else f"{i}. {label}"
         )
         top5_rows += (
             f"<tr>"
-            f'<td style="padding:9px;border:1px solid #d8e0e8;vertical-align:top;text-align:left;">{i}</td>'
-            f'<td style="padding:9px;border:1px solid #d8e0e8;vertical-align:top;text-align:left;">{fact}</td>'
-            f'<td style="padding:9px;border:1px solid #d8e0e8;vertical-align:top;text-align:left;">{reading}</td>'
+            f'<td style="padding:11px;border:1px solid #d8e0e8;vertical-align:top;text-align:left;">{prio_cell}</td>'
+            f'<td style="padding:11px;border:1px solid #d8e0e8;vertical-align:top;text-align:left;">{action}</td>'
             f"</tr>"
-        )
-
-    notes_html = ""
-    if validation_notes:
-        notes_p = "".join(
-            f'<p class="source-note" style="font-size:12px;color:#647686;margin-top:9px;">{escape(str(note))}</p>'
-            for note in validation_notes
-        )
-        notes_html = (
-            f'<section class="grouped-intel" style="background:#fff;border:1px solid #d5e0ea;border-radius:12px;padding:21px;margin:20px 0;line-height:1.5;color:#203544;">'
-            f'<h2 style="color:#113b5b;margin-top:0;">NOTAS DE VALIDACIÓN — FUENTES, DUPLICACIONES Y ALCANCE</h2>'
-            f"{notes_p}</section>"
         )
 
     logo_html = (
@@ -147,58 +286,9 @@ def render_report_html(report: dict[str, Any], has_logo: bool = False) -> str:
         else ""
     )
 
-    subtitle_line = (
-        f"{edition_date} · Edición de cierre {closing_date}"
-        if closing_date
-        else edition_date
+    edition_meta = escape(
+        report.get("edition_subtitle")
+        or f"Edición verificada · cierre {closing_date} · {len(stories)} noticias y bloques de indicadores"
     )
 
-    return f"""<!DOCTYPE html>
-<html lang="es"><head><meta charset="utf-8"/><meta content="width=device-width,initial-scale=1" name="viewport"/><title>STURAM S.A. | Informe Estratégico Diario | {edition_date}</title><style>
-body{{font:15px Arial,sans-serif;background:#f1f4f7;color:#1a2633;margin:0}}
-header{{background:#102e48;color:white;padding:25px 5%;position:relative}}
-header img{{max-width:175px;max-height:90px;object-fit:contain;background:white;padding:10px;border-radius:8px}}
-header h1{{font-size:64px;line-height:1.08;text-transform:uppercase;font-weight:700;margin:7px 0}}
-.brand-company{{font-weight:bold;letter-spacing:.03em}}
-main{{max-width:1000px;margin:auto;padding:24px 18px}}
-.lead,.story{{background:white;border:1px solid #dee4ec;border-radius:12px;padding:22px;margin-bottom:17px}}.story{{break-inside:avoid}}
-.meta{{color:#587085;font-size:13px}}.story .meta .country-strong{{color:#0648C8;font-size:26px;font-weight:800;line-height:1.25;display:inline-block}}
-.story h2{{font-size:20px;color:#123a58;margin:8px 0}}.tag{{font-weight:700;color:#a74923}}
-.f{{margin:8px 0;line-height:1.6}}.impact{{background:#edf4f9;border-left:4px solid #297c9d;padding:12px;margin-top:12px}}
-.news-bullets{{padding-left:24px;margin:10px 0 14px;line-height:1.52}}.news-bullets li{{margin:0 0 5px 0}}
-.strategic-summary{{background:#f4f8fc;border:1px solid #d5e1ed;border-left:5px solid #14548b;padding:18px 22px;margin:18px 0 28px}}
-.strategic-summary h2{{margin-top:0;color:#124875}}.strategic-summary p{{padding-left:4px;margin:8px 0}}
-.management{{background:#fff;border:1px solid #cedbe8;border-radius:12px;padding:24px;margin:25px 0}}
-.management h2{{color:#113b5b}}.management h3{{color:#205277}}
-.priority-table,.data-table{{border-collapse:collapse;width:100%;font-size:13px;margin:14px 0}}
-.priority-table td,.priority-table th,.data-table td,.data-table th{{padding:9px;border:1px solid #d8e0e8;vertical-align:top;text-align:left}}
-.priority-table th,.data-table th{{background:#153752;color:white}}
-a{{color:#126192;text-decoration:underline}}.source-note{{font-size:12px;color:#647686;margin-top:9px}}
-.grouped-intel{{background:#fff;border:1px solid #d5e0ea;border-radius:12px;padding:21px;margin:20px 0;line-height:1.5;color:#203544}}
-@media(max-width:650px){{header h1{{font-size:clamp(34px,9vw,64px)}}.story .meta .country-strong{{font-size:24px}}}}
-@page{{size:A4 portrait;margin:11mm 12mm}}
-@media print{{html,body{{background:white!important;color:#1a2633!important;-webkit-print-color-adjust:exact;print-color-adjust:exact}}body{{font-size:9pt!important;line-height:1.18!important}}
-header{{padding:12px 15px!important;break-before:auto!important}}header h1{{font-size:28pt!important;line-height:1.03!important}}header img{{max-width:112px!important;max-height:52px!important;padding:5px!important}}
-main{{max-width:none!important;padding:0!important}}
-main>.strategic-summary{{page-break-after:always!important;break-after:page!important;font-size:9pt!important;line-height:1.2!important;padding:8px 11px!important;margin:4px 0 0!important}}
-.strategic-summary h2{{font-size:14pt!important;margin:0 0 5px!important}}.strategic-summary p{{margin:4px 0!important}}
-main>.story{{font-size:8.4pt!important;line-height:1.14!important;padding:7px 9px!important;margin:0 0 6px!important;break-inside:avoid!important;page-break-inside:avoid!important}}
-main>.story.print-page-start{{break-before:page!important;page-break-before:always!important}}
-.story h2{{font-size:11.4pt!important;margin:3px 0 4px!important}}.story .meta .country-strong{{font-size:13pt!important}}
-.story .news-bullets{{padding-left:16px!important;margin:3px 0!important;line-height:1.15!important}}.story .news-bullets li{{margin-bottom:2px!important}}
-.story .impact{{padding:5px 8px!important;margin-top:4px!important;line-height:1.15!important}}
-.story .source-note{{font-size:7pt!important;margin:3px 0!important}}
-.management{{break-before:page!important;page-break-before:always!important;padding:12px!important;margin:0!important}}
-.priority-table{{font-size:8.6pt!important}}.priority-table td,.priority-table th{{padding:6px!important}}
-main > .strategic-summary:first-child {{ font-size:7.75pt !important; line-height:1.13!important; padding:6px 9px!important; margin:0!important; page-break-after:always!important; break-after:page!important; }}
-main > .strategic-summary:first-child p {{ margin:3px 0!important; line-height:1.12!important; }}
-main > .strategic-summary:first-child h2 {{font-size:13pt!important;margin:0 0 5px!important;}}
-.grouped-intel{{page-break-before:always!important;break-before:page!important;}}
-.summary-item{{font-size:8.9pt!important;line-height:1.16!important;margin:4px 0!important}} .kpi{{font-size:8pt!important}} .kpi th,.kpi td{{padding:4px 5px!important}}
-}}
-.summary-item{{font-size:14px;line-height:1.46;margin:8px 0;}}
-.kpi{{width:100%;border-collapse:collapse;margin:9px 0 12px;font-size:12px;}}
-.kpi th,.kpi td{{padding:7px 9px;border:1px solid #d6e2ea;text-align:left;vertical-align:top;}}
-.kpi th{{background:#153752;color:white}}
-.report-note{{color:#5b7182;font-size:12px;line-height:1.45}}
-</style></head><body style="font:15px Arial,sans-serif;background:#f1f4f7;color:#1a2633;margin:0;"><header style="background:#102e48;color:white;padding:25px 5%;position:relative;">{logo_html}<p class="brand-company" style="font-weight:bold;letter-spacing:.03em;margin:6px 0;">STURAM S.A.</p><h1 style="font-size:44px;line-height:1.08;text-transform:uppercase;font-weight:700;margin:7px 0;">INFORME ESTRATÉGICO DIARIO</h1><p style="margin:6px 0;">{subtitle_line}</p></header><main style="max-width:1000px;margin:auto;padding:24px 18px;"><section class="strategic-summary" style="background:#f4f8fc;border:1px solid #d5e1ed;border-left:5px solid #14548b;padding:18px 22px;margin:18px 0 28px;"><h2 style="margin-top:0;color:#124875;">RESUMEN ESTRATÉGICO — IMPACTO STURAM</h2>{summary_html}</section>{stories_html}<section class="management" style="background:#fff;border:1px solid #cedbe8;border-radius:12px;padding:24px;margin:25px 0;"><h2 style="color:#113b5b;margin-top:0;">ANÁLISIS GERENCIAL FINAL — LAS CINCO NOTICIAS DE MAYOR IMPACTO</h2><table class="priority-table" style="border-collapse:collapse;width:100%;font-size:13px;margin:14px 0;"><thead><tr><th style="padding:9px;border:1px solid #d8e0e8;vertical-align:top;text-align:left;background:#153752;color:white;">Prioridad</th><th style="padding:9px;border:1px solid #d8e0e8;vertical-align:top;text-align:left;background:#153752;color:white;">Hecho y cifra contrastada</th><th style="padding:9px;border:1px solid #d8e0e8;vertical-align:top;text-align:left;background:#153752;color:white;">Lectura gerencial específica para STURAM</th></tr></thead><tbody>{top5_rows}</tbody></table></section>{notes_html}</main></body></html>"""
+    return f"""<!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>STURAM S.A. | Informe estratégico diario | {edition_date}</title><style>body{{font:15px Arial,sans-serif;background:#f1f4f7;color:#1a2633;margin:0}}header{{background:#102e48;color:white;padding:25px 5%;position:relative}}header h1{{font-size:64px;line-height:1.08;text-transform:uppercase;font-weight:700;margin:7px 0}}header p{{margin:6px 0}}main{{max-width:1000px;margin:auto;padding:24px 18px}}.story{{background:white;border:1px solid #dee4ec;border-radius:12px;padding:22px;margin-bottom:17px;break-inside:avoid}}.meta{{color:#587085;font-size:13px}}.story h2{{font-size:20px;color:#123a58;margin:8px 0}}.story .meta .country-strong{{color:#0648C8;font-size:26px;font-weight:800;line-height:1.25;display:inline-block}}.f{{margin:8px 0;line-height:1.6}}.impact{{background:#edf4f9;border-left:4px solid #297c9d;padding:12px;margin-top:12px}}.tag{{font-weight:700;color:#a74923}}a{{color:#126192}}small{{color:#687b89}}.sources{{font-size:12px;margin:8px 0 0;line-height:1.4}}.strategic-summary{{background:#f4f8fc;border:1px solid #d5e1ed;border-left:5px solid #14548b;padding:18px 22px;margin:4px 0 28px}}.strategic-summary h2{{margin-top:0;color:#124875}}.strategic-summary p{{padding-left:4px;line-height:1.5;margin:9px 0}}.management{{background:#fff;border:1px solid #cedbe8;border-radius:12px;padding:24px;margin:25px 0}}.management h2{{color:#113b5b}}.management h3{{color:#205277}}.priority-table{{border-collapse:collapse;width:100%;font-size:13px;margin:18px 0}}.priority-table td,.priority-table th{{padding:11px;border:1px solid #d8e0e8;vertical-align:top;text-align:left}}.priority-table th{{background:#153752;color:white}}.grouped-intel{{background:#fff;border:1px solid #d5e0ea;border-radius:12px;padding:24px;margin:22px 0;line-height:1.58;color:#203544}}.grouped-intel h2{{color:#114464;font-size:22px;margin:0 0 12px}}.grouped-intel h3{{color:#205879;font-size:16px;margin:16px 0 7px}}.grouped-intel p{{margin:6px 0}}.chart{{margin:12px 0;max-width:700px}}.chart svg{{width:100%;height:auto;display:block}}.chart-note{{font-size:11px;color:#587085;margin:3px 0}}.print-action{{font:14px Arial;padding:8px 16px;border:1px solid #587085;border-radius:5px;background:#fff;color:#102e48;cursor:pointer}}.review{{font-size:13px}}.review details{{margin:8px 0}}.review summary{{cursor:pointer;color:#205879;font-weight:bold}}@media(max-width:650px){{header h1{{font-size:clamp(32px,9vw,64px)}}.story .meta .country-strong{{font-size:26px}}.story{{padding:15px}}main{{padding:14px}}.priority-table td,.priority-table th{{padding:6px}}}}@page{{size:A4 portrait;margin:11mm 12mm}}@media print{{body{{font-size:9pt;line-height:1.2;print-color-adjust:exact;-webkit-print-color-adjust:exact;background:white}}header{{position:static;padding:12px 15px}}header h1{{font-size:28pt;line-height:1}}.print-action{{display:none}}main{{padding:8px 0;max-width:none}}.strategic-summary{{font-size:10.3pt;line-height:1.25;padding:10px 16px;margin-bottom:0}}.strategic-summary p{{line-height:1.28;margin:8px 0}}.story-page{{break-before:page}}.story{{padding:9px 12px;margin:0 0 7px;break-inside:avoid}}.story h2{{font-size:12pt;margin:3px 0}}.story .meta .country-strong{{font-size:13pt}}.meta{{font-size:8pt}}.impact{{padding:5px 8px;margin-top:5px}}.f{{line-height:1.3;margin:4px 0}}.sources{{font-size:7.7pt;margin:4px 0}}.chart{{max-width:460px;margin:4px 0}}.grouped-intel,.management{{padding:13px;margin:0;break-before:page}}.grouped-intel{{font-size:9pt;line-height:1.3}}.management{{break-inside:avoid}}.priority-table{{font-size:9pt;margin:7px 0}}.priority-table td,.priority-table th{{padding:6px}}.review{{font-size:8pt}}.review details{{display:none}}}}</style></head><body style="font:15px Arial,sans-serif;background:#f1f4f7;color:#1a2633;margin:0;"><header style="background:#102e48;color:white;padding:25px 5%;position:relative;">{logo_html}<div style="font-weight:bold;letter-spacing:.03em;">STURAM S.A.</div><h1 style="font-size:48px;line-height:1.08;text-transform:uppercase;font-weight:700;margin:7px 0;">INFORME ESTRATÉGICO DIARIO</h1><p style="margin:6px 0;">{edition_date}</p><p style="margin:6px 0;">{edition_meta}</p><button class="print-action" onclick="window.print()" style="font:14px Arial;padding:8px 16px;border:1px solid #587085;border-radius:5px;background:#fff;color:#102e48;cursor:pointer;">Imprimir / guardar PDF</button></header><main style="max-width:1000px;margin:auto;padding:24px 18px;"><section class="strategic-summary" style="background:#f4f8fc;border:1px solid #d5e1ed;border-left:5px solid #14548b;padding:18px 22px;margin:4px 0 28px;"><h2 style="margin-top:0;color:#124875;">RESUMEN ESTRATÉGICO — IMPACTO STURAM</h2>{summary_html}</section>{pages_html}{bulletins_html}{control_html}<section class="management" style="background:#fff;border:1px solid #cedbe8;border-radius:12px;padding:24px;margin:25px 0;"><h2 style="color:#113b5b;margin-top:0;">ANÁLISIS GERENCIAL FINAL — LAS CINCO NOTICIAS DE MAYOR IMPACTO</h2><table class="priority-table" style="border-collapse:collapse;width:100%;font-size:13px;margin:18px 0;"><thead><tr><th style="padding:11px;border:1px solid #d8e0e8;vertical-align:top;text-align:left;background:#153752;color:white;">Prioridad</th><th style="padding:11px;border:1px solid #d8e0e8;vertical-align:top;text-align:left;background:#153752;color:white;">Acción gerencial propuesta</th></tr></thead><tbody>{top5_rows}</tbody></table><p><small style="color:#687b89;">Impactos y acciones son análisis prospectivos; no representan resultados observados en STURAM sin datos internos.</small></p></section></main></body></html>"""

@@ -48,7 +48,9 @@ def run_qa_checks(
         )
 
     for s in stories:
-        has_content = bool(s.get("bullets") or s.get("fact_description"))
+        has_content = bool(
+            s.get("fact_paragraph") or s.get("bullets") or s.get("fact_description")
+        )
         if not s.get("title") or not has_content or not s.get("impact_detail"):
             errors.append(f"Noticia incompleta en {s.get('region')}: {s.get('title')}")
         has_source = bool(s.get("sources") or s.get("source_url"))
