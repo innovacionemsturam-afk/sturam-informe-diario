@@ -9,7 +9,7 @@ from pathlib import Path
 from config import EMAIL_CC, EMAIL_TO, PLAIN_TEXT_ALT, SUBJECT_PREFIX, TZ_CORDOBA
 from fetch_data import collect_daily_bundle
 from html_template import render_report_html
-from mailer import build_standalone_html, send_html_email
+from mailer import build_standalone_html, render_pdf_from_html, send_html_email
 from qa_check import run_qa_checks
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -175,7 +175,12 @@ def main() -> None:
         )
 
     has_logo = LOGO_PATH.exists()
-    html_body = render_report_html(report, has_logo=has_logo, bundle=bundle)
+    html_body = render_report_html(
+        report, has_logo=has_logo, bundle=bundle, for_email_body=True
+    )
+    html_for_pdf = render_report_html(
+        report, has_logo=has_logo, bundle=bundle, for_email_body=False
+    )
 
     if args.test_to:
         to_list = [args.test_to]
@@ -208,17 +213,18 @@ def main() -> None:
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     out_file = OUTPUT_DIR / f"informe_{date_iso}.html"
     out_file.write_text(
-        build_standalone_html(html_body, LOGO_PATH if has_logo else None),
+        build_standalone_html(html_for_pdf, LOGO_PATH if has_logo else None),
         encoding="utf-8",
     )
-    print(f"HTML generado correctamente en: {out_file}")
+    pdf_file = OUTPUT_DIR / f"Informe_Estrategico_STURAM_{date_iso}.pdf"
+    has_pdf = render_pdf_from_html(out_file, pdf_file)
+    print(f"HTML generado en: {out_file} | PDF generado: {has_pdf}")
 
     if args.dry_run:
         print("Modo --dry-run: no se envió correo.")
         return
 
     if args.test_to or args.send:
-        attach_name = f"Informe_Estrategico_STURAM_{date_iso}.html"
         msg_id = send_html_email(
             subject=subject,
             plain_text=PLAIN_TEXT_ALT,
@@ -226,7 +232,7 @@ def main() -> None:
             to_addrs=to_list,
             cc_addrs=cc_list,
             logo_path=LOGO_PATH if has_logo else None,
-            attach_html_filename=attach_name,
+            pdf_attachment_path=pdf_file if has_pdf else None,
         )
         print(f"Correo enviado exitosamente. Message-ID: {msg_id}")
 

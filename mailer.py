@@ -1,8 +1,8 @@
-"""Envío de correo HTML por Gmail (SMTP SSL con App Password).
+"""Envío de correo HTML por Gmail (SMTP SSL con App Password) optimizado anti-spam.
 
-Mantiene el informe completo visible en el cuerpo del correo (con el logo
-embebido por Content-ID) y, adicionalmente, adjunta el archivo .html autónomo
-(con el logo incrustado en Base64) listo para descargar y compartir.
+Incluye cabeceras RFC completas (Date, Message-ID), cero JavaScript, cuerpo HTML
+limpio con logo CID y archivo PDF A4 vertical adjunto (generado con WeasyPrint)
+para compartir fácilmente sin penalización de filtros antispam.
 """
 
 import base64
@@ -10,19 +10,38 @@ from email.mime.application import MIMEApplication
 from email.mime.image import MIMEImage
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
-from email.utils import make_msgid
+from email.utils import formatdate, make_msgid
 from pathlib import Path
 import os
+import shutil
 import smtplib
+import subprocess
 
 
 def build_standalone_html(html_body: str, logo_path: Path | None) -> str:
-    """Reemplaza cid:sturam_logo por un data URI Base64 para el archivo .html descargable."""
+    """Reemplaza cid:sturam_logo por un data URI Base64 para renderizado autónomo / PDF."""
     if not logo_path or not logo_path.exists():
         return html_body
     b64_logo = base64.b64encode(logo_path.read_bytes()).decode("ascii")
     data_uri = f"data:image/png;base64,{b64_logo}"
     return html_body.replace("cid:sturam_logo", data_uri)
+
+
+def render_pdf_from_html(html_file: Path, pdf_file: Path) -> bool:
+    """Convierte el archivo HTML autónomo en un PDF A4 vertical usando WeasyPrint."""
+    weasy_bin = shutil.which("weasyprint")
+    if not weasy_bin:
+        return False
+    try:
+        subprocess.run(
+            [weasy_bin, "--quiet", str(html_file), str(pdf_file)],
+            check=True,
+            timeout=60,
+        )
+        return pdf_file.exists() and pdf_file.stat().st_size > 1000
+    except Exception as exc:
+        print(f"Advertencia: no se pudo generar PDF con WeasyPrint: {exc}")
+        return False
 
 
 def send_html_email(
@@ -32,15 +51,13 @@ def send_html_email(
     to_addrs: list[str],
     cc_addrs: list[str] | None = None,
     logo_path: Path | None = None,
-    attach_html_filename: str | None = None,
+    pdf_attachment_path: Path | None = None,
 ) -> str:
-    """Envía el correo con cuerpo HTML + CID y adjunta el archivo .html compartible."""
+    """Envía el correo HTML con logo CID y adjunta el PDF A4 vertical si está disponible."""
     sender = os.environ.get("GMAIL_SENDER", "innovacion.emsturam@gmail.com")
     app_password = (os.environ.get("GMAIL_APP_PASSWORD") or "").replace(" ", "")
     if not app_password:
-        raise RuntimeError(
-            "Falta GMAIL_APP_PASSWORD en variables de entorno para envío autónomo en la nube."
-        )
+        raise RuntimeError("Falta GMAIL_APP_PASSWORD en variables de entorno.")
 
     cc_list = cc_addrs or []
 
@@ -58,23 +75,21 @@ def send_html_email(
     else:
         related_part = alt_part
 
-    # Contenedor mixed para incluir el cuerpo visual + el archivo .html adjunto
-    msg = MIMEMultipart("mixed")
-    msg.attach(related_part)
+    if pdf_attachment_path and pdf_attachment_path.exists():
+        msg = MIMEMultipart("mixed")
+        msg.attach(related_part)
+        pdf_part = MIMEApplication(pdf_attachment_path.read_bytes(), _subtype="pdf")
+        pdf_part.add_header(
+            "Content-Disposition", "attachment", filename=pdf_attachment_path.name
+        )
+        msg.attach(pdf_part)
+    else:
+        msg = related_part
 
-    fname = attach_html_filename or "Informe_Estrategico_STURAM.html"
-    standalone_html = build_standalone_html(html_body, logo_path)
-    html_attachment = MIMEApplication(
-        standalone_html.encode("utf-8"), _subtype="html"
-    )
-    html_attachment.add_header(
-        "Content-Disposition", "attachment", filename=fname
-    )
-    msg.attach(html_attachment)
-
-    msg_id = make_msgid(domain="emsturam.com.ar")
+    msg_id = make_msgid(domain="gmail.com")
+    msg["Date"] = formatdate(localtime=True)
     msg["Message-ID"] = msg_id
-    msg["From"] = sender
+    msg["From"] = f"Informe Estratégico STURAM <{sender}>"
     msg["To"] = ", ".join(to_addrs)
     if cc_list:
         msg["Cc"] = ", ".join(cc_list)
